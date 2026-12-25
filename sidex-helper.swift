@@ -716,7 +716,7 @@ func jsonRoot(_ data: Data) -> [String: Any]? {
     return object as? [String: Any]
 }
 
-func devicesCommand() throws {
+func devicesCommand(wifiOnly: Bool) throws {
     guard let root = jsonRoot(standardInputData()) else { return }
     let devices = ((root["result"] as? [String: Any])?["devices"] as? [[String: Any]]) ?? []
     for device in devices {
@@ -728,6 +728,8 @@ func devicesCommand() throws {
             ?? device["deviceProperties"] as? [String: Any] ?? [:]
         let connection = properties["connection"] as? [String: Any]
             ?? device["connectionProperties"] as? [String: Any] ?? [:]
+        let connectionState = (connection["state"] ?? connection["tunnelState"]) as? String
+        if connectionState == "unavailable" { continue }
         let udid = (hardware["udid"] as? String) ?? (device["udid"] as? String) ?? ""
         guard isUDID(udid) else { continue }
         if (hardware["reality"] as? String) == "simulated" { continue }
@@ -738,6 +740,7 @@ func devicesCommand() throws {
         let osVersion = (version as? String) ?? "?"
         let name = (state["name"] as? String) ?? (hardware["marketingName"] as? String) ?? "device"
         var transport = (connection["transportType"] as? String) ?? "?"
+        if wifiOnly && (transport != "localNetwork" || connection["pairingState"] as? String != "paired") { continue }
         if transport == "wired" { transport = "USB" }
         else if transport == "localNetwork" { transport = "Wi-Fi" }
         print("\(udid)|\(name) (iOS \(osVersion), \(transport))")
@@ -824,21 +827,46 @@ func teamIDsCommand() throws {
     for team in teams { print(team) }
 }
 
+// Only top-level applications are install targets. A prefix can also match a widget,
+// a different team's copy, or an entirely unrelated application.
 func installedBundleCommand(_ arguments: [String]) throws {
-    guard let wanted = arguments.first else { throw HelperError("usage: installed-bundle WANT") }
-    guard let root = jsonRoot(standardInputData()) else { return }
-    var bundles: [String] = []
-    func walk(_ object: Any) {
-        if let dictionary = object as? [String: Any] {
-            if let bundle = dictionary["bundleIdentifier"] as? String { bundles.append(bundle) }
-            for value in dictionary.values { walk(value) }
-        } else if let array = object as? [Any] {
-            for value in array { walk(value) }
-        }
+    guard let wanted = arguments.first else { throw HelperError("usage: installed-bundle WANT [TEAM]") }
+    guard let result = jsonRoot(standardInputData())?["result"] as? [String: Any],
+          let apps = result["apps"] as? [[String: Any]] else {
+        throw HelperError("cannot read installed apps from devicectl")
     }
-    walk(root)
-    if let exact = bundles.first(where: { $0 == wanted }) { print(exact) }
-    else if let extensionMatch = bundles.first(where: { $0.hasPrefix(wanted + ".") }) { print(extensionMatch) }
+    let team = arguments.count > 1 ? arguments[1] : ""
+    let preferred = team.isEmpty || wanted.hasSuffix("." + team) ? wanted : wanted + "." + team
+    var rows: [String] = []
+    for app in apps {
+        guard let id = app["bundleIdentifier"] as? String else { continue }
+        // Other sideloaders append a three-character suffix to LiveContainer copies.
+        let clone = wanted == "com.kdt.livecontainer" && !team.isEmpty && id.hasSuffix("." + team)
+            && id.range(of: #"^com\.kdt\.livecontainer[A-Za-z0-9]{3}\.[A-Z0-9]{10}$"#, options: .regularExpression) != nil
+        let original = id == wanted && app["builtByDeveloper"] as? Bool != false && app["defaultApp"] as? Bool != true
+        guard id == preferred || clone || original else { continue }
+        let version = app["version"] as? String ?? ""
+        let build = app["bundleVersion"] as? String ?? ""
+        let url = app["url"] as? String ?? ""
+        let row = "\(id)|\(version)|\(build)|\(url)"
+        if id == preferred { rows.insert(row, at: 0) } else { rows.append(row) }
+    }
+    for row in rows { print(row) }
+}
+
+func liveContainerRelease(_ arguments: [String]) throws {
+    guard arguments.count == 2, let release = jsonRoot(standardInputData()),
+          let tag = release["tag_name"] as? String,
+          (arguments[0] == "nightly" ? tag == "nightly" : release["prerelease"] as? Bool == false),
+          let assets = release["assets"] as? [[String: Any]],
+          let asset = assets.first(where: { $0["name"] as? String == arguments[1] }),
+          let url = asset["browser_download_url"] as? String,
+          url.hasPrefix("https://github.com/LiveContainer/LiveContainer/releases/download/"),
+          let digest = asset["digest"] as? String,
+          digest.range(of: "^sha256:[0-9a-f]{64}$", options: .regularExpression) != nil else {
+        throw HelperError("no matching LiveContainer IPA with SHA-256 in GitHub release")
+    }
+    print("\(tag)|\(digest.dropFirst(7))|\(url)")
 }
 
 func fetchRecordCommand(_ arguments: [String]) throws {
@@ -1040,10 +1068,11 @@ enum SidexHelper {
     static let usageText = """
     usage: sidex-helper <command>
 
-      devices                        devicectl "list devices" JSON on stdin -> "UDID|Name (iOS x, USB)" lines
+      devices [wifi]                 devicectl "list devices" JSON on stdin -> "UDID|Name (iOS x, USB)" lines
       apps MODE [TEAM]               devicectl "info apps" JSON on stdin -> "Name<TAB>Bundle<TAB>team" lines
       team-ids                       devicectl apps JSON on stdin -> Team IDs in bundle ids, one per line
-      installed-bundle WANT          devicectl apps JSON on stdin -> installed bundle id
+      installed-bundle WANT [TEAM]   installed targets: bundle|version|build|url
+      lc-release CHANNEL ASSET       GitHub release JSON -> tag|sha256|url
       fetch-record UDID OUT          stored pairing record from usbmuxd
       unpair UDID                    forget this Mac on the iPhone (Trust dialog next time)
       pair UDID OUT [--timeout SEC]  live "ProtocolVersion 2" pairing
@@ -1062,10 +1091,11 @@ enum SidexHelper {
         }
         arguments.removeFirst()
         switch command {
-        case "devices": try devicesCommand()
+        case "devices": try devicesCommand(wifiOnly: arguments.first == "wifi")
         case "apps": try appsCommand(arguments)
         case "team-ids": try teamIDsCommand()
         case "installed-bundle": try installedBundleCommand(arguments)
+        case "lc-release": try liveContainerRelease(arguments)
         case "fetch-record": try fetchRecordCommand(arguments)
         case "unpair": try unpairCommand(arguments)
         case "pair": try pairCommand(arguments)

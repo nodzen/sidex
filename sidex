@@ -1,9 +1,12 @@
 #!/bin/bash
 set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+UDID=""; APPS_JSON=""
+EXPIRY_DIR="$HOME/Library/Application Support/sidex/profiles"
 
-fail() { echo "ERROR: $*" >&2; exit "${2:-1}"; }
+fail() { echo "ERROR: $1" >&2; exit "${2:-1}"; }
 info() { echo "==> $*"; }
+source "$SCRIPT_DIR/sidex-auto.sh" || fail "Missing sidex-auto.sh"
 
 HELPER=""
 ensure_helper() {
@@ -37,11 +40,56 @@ ask() { # $1=prompt $2=default -> REPLY
   done
 }
 
-confirm() { # $1=question -> 0=yes
-  local R
-  printf '%s [y/N]: ' "$1" >&2
-  IFS= read -r R || return 1
-  case "$R" in [Yy]*) return 0 ;; *) return 1 ;; esac
+# menu prompt default key|label ... -> REPLY. Never put ANSI escapes into pipes.
+menu() {
+  local title="$1" default="$2" entry i=0 pos=0 key seq rest width
+  local -a keys labels
+  shift 2
+  for entry in "$@"; do
+    keys[i]="${entry%%|*}"; labels[i]="${entry#*|}"
+    [ "${keys[i]}" != "$default" ] || pos=$i
+    i=$((i+1))
+  done
+  if [ ! -t 0 ] || [ ! -t 2 ] || [ "${TERM:-}" = dumb ]; then
+    for ((i=0;i<$#;i++)); do printf '  %s) %s\n' "${keys[i]}" "${labels[i]}" >&2; done
+    ask "$title" "$default"
+    return
+  fi
+  width="$(tput cols 2>/dev/null)" || width=80
+  [ "${width:-0}" -ge 12 ] || width=80
+  printf '%s  (↑/↓ select · Enter confirm · q back)\n' "$title" >&2
+  while :; do
+    for ((i=0;i<$#;i++)); do
+      if [ "$i" = "$pos" ]; then printf '\r\033[2K\033[1;36m  ▸ '; else printf '\r\033[2K    '; fi
+      printf '%s) %s\033[0m\n' "${keys[i]}" "${labels[i]:0:width-9}"
+    done >&2
+    IFS= read -rsn1 key || fail "No input (terminal closed?)"
+    case "$key" in
+      ''|$'\r') REPLY="${keys[pos]}"; return 0 ;;
+      q|Q) REPLY=q; return 0 ;;
+      $'\033')
+        if ! IFS= read -rsn1 -t 1 seq; then REPLY=q; return 0; fi
+        case "$seq" in
+          '['|O)
+            IFS= read -rsn1 -t 1 seq || seq=''
+            case "$seq" in
+              A|D) pos=$(((pos+$#-1)%$#)) ;;
+              B|C) pos=$(((pos+1)%$#)) ;;
+            esac ;;
+        esac ;;
+      /|.|\'|\") # Terminal drag & drop at the install menu
+        printf '%s' "$key" >&2
+        IFS= read -r rest || fail "No input"
+        REPLY="$key$rest"; return 0 ;;
+      *) for ((i=0;i<$#;i++)); do [ "${keys[i]}" != "$key" ] || pos=$i; done ;;
+    esac
+    printf '\033[%dA' "$#" >&2
+  done
+}
+
+confirm() {
+  menu "$1" n 'n|No' 'y|Yes'
+  case "$REPLY" in [Yy]*) return 0 ;; *) return 1 ;; esac
 }
 
 list_has() { # 0 when $1 is an element of the whitespace-separated list in $2
@@ -52,11 +100,14 @@ usage() {
   echo "usage:"
   echo "  sidex                                                     interactive menu"
   echo "  sidex <app.ipa> [--keep-watch]                            install / refresh app"
+  echo "  sidex install [stable|nightly] [--sidestore]              install LiveContainer from GitHub"
   echo "  sidex pair [--to NAME|BUNDLE] [--out FILE] [--save-only]  lockdown pairing file, optionally push into app"
   echo "  sidex cert [--password PW] [--out FILE] [--push-to NAME|BUNDLE] [--import-to NAME|BUNDLE]"
   echo "                                                            export dev identity as .p12 (LiveContainer JIT-less)"
   echo "  sidex devices                                             list connected iPhones/iPads"
   echo "  sidex apps                                                list apps installed on the device"
+  echo "  sidex auto [enable [IPA]|status|disable]                 home Wi-Fi auto-refresh"
+  echo "  sidex status [--remind]                                   saved profile expiries, optionally sync Reminders"
   echo "  sidex unpair                                              forget this Mac on the iPhone (Trust asked again)"
   echo ""
   echo "env: SIDEX_TEAM=XXXXXXXXXX  skip Team ID detection (multiple Apple IDs)"
@@ -74,19 +125,24 @@ list_devices() {
 }
 
 select_device() { # sets UDID; asks when several devices are connected
-  local LIST N I=0
+  [ -z "${UDID:-}" ] || return 0
+  local LIST N I=0 U LBL selected
   LIST="$(list_devices)"
-  [ -n "$LIST" ] || fail "No iPhone found. Connect via USB/Wi-Fi, tap Trust, keep it unlocked."
+  if [ -z "$LIST" ]; then
+    echo "No iPhone found. Connect via USB/Wi-Fi, tap Trust, keep it unlocked." >&2
+    return 1
+  fi
   N="$(printf '%s\n' "$LIST" | grep -c . || true)"
-  if [ "$N" = 1 ]; then UDID="${LIST%%|*}"; return 0; fi
-  echo "Several devices connected:" >&2
+  if [ "$N" = 1 ]; then UDID="${LIST%%|*}"; DEVICE_NAME="${LIST#*|}"; return 0; fi
+  local -a options
   while IFS='|' read -r U LBL; do
-    I=$((I+1)); echo "  $I) $LBL   $U" >&2
+    I=$((I+1)); options+=("$I|$LBL   $U")
   done <<< "$LIST"
   while :; do
-    ask "Device number" 1
-    UDID="$(printf '%s\n' "$LIST" | awk -F'|' -v n="$REPLY" 'NR==n{print $1}')"
-    [ -n "$UDID" ] && return 0
+    menu "Choose device (q to quit)" 1 "${options[@]}"
+    case "$REPLY" in q|Q) exit 0 ;; esac
+    selected="$(printf '%s\n' "$LIST" | awk -v n="$REPLY" 'NR==n')"
+    if [ -n "$selected" ]; then UDID="${selected%%|*}"; DEVICE_NAME="${selected#*|}"; return 0; fi
     echo "  No device $REPLY." >&2
   done
 }
@@ -133,19 +189,20 @@ resolve_bundle() {
 pick_app() {
   local LIST I=0 NM B MK ANS
   LIST="$(apps_query pair-targets)"
+  local -a options
+  options=('q|Skip')
   if [ -n "$LIST" ]; then
-    echo "Target app on the iPhone:" >&2
     while IFS=$'\t' read -r NM B MK; do
       [ -n "$B" ] || continue
-      I=$((I+1)); echo "  $I) $NM  ($B)" >&2
+      I=$((I+1)); options+=("$I|$NM  ($B)")
     done <<< "$LIST"
   else
     echo "No SideStore / LiveContainer / StikDebug found on the device." >&2
   fi
   while :; do
-    printf 'App number, name or Bundle ID (Enter to skip): ' >&2
-    IFS= read -r ANS || return 1
-    [ -n "$ANS" ] || return 1
+    menu "Target app on the iPhone" q "${options[@]}" 'm|Enter name or Bundle ID'
+    case "$REPLY" in q|Q) return 1 ;; m|M) ask "Name or Bundle ID" ;; esac
+    ANS="$REPLY"
     case "$ANS" in
       *[!0-9]*) ;;   # not a number: try it as a name / bundle id
       *)
@@ -199,14 +256,15 @@ detect_team() {
     if [ "$N" = 1 ]; then
       TEAM="$LIST"
     elif [ "$N" -gt 1 ]; then
-      echo "Several Team IDs found:" >&2
+      local -a options
       for T in $LIST; do
         I=$((I+1)); MARK=""
         list_has "$T" "$DEV" && MARK="   (signs apps already on this iPhone)"
-        echo "  $I) $T$MARK" >&2
+        options+=("$I|$T$MARK")
       done
       while :; do
-        ask "Team number" 1
+        menu "Choose signing team" 1 "${options[@]}"
+        case "$REPLY" in q|Q) exit 0 ;; esac
         I=0; TEAM=""
         for T in $LIST; do
           I=$((I+1))
@@ -238,11 +296,134 @@ find_cert() { # needs TEAM set; matches by certificate, not hash (used by "cert"
   [ -n "$CERT" ] || fail "No Apple Development certificate for $TEAM"
 }
 
-profile_has_device() { # $1=mobileprovision $2=UDID -> 0 if the profile carries the device
-  local OUT
-  OUT="$(security cms -D -i "$1" 2>/dev/null)" || OUT=""
-  [ -n "$OUT" ] || OUT="$(cat "$1" 2>/dev/null)" || return 1
-  echo "$OUT" | grep -qF "<string>$2</string>"
+# Xcode has no force-renew flag. Temporarily hide only this install's free,
+# Xcode-managed profiles. Backups stay beside the originals, never in $WORK.
+hold_profiles() {
+  local dir file plist app_id uuid
+  for dir in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" \
+             "$HOME/Library/MobileDevice/Provisioning Profiles"; do
+    for file in "$dir"/*.mobileprovision; do
+      [ -f "$file" ] && [ ! -L "$file" ] || continue
+      plist="$(security cms -D -i "$file" 2>/dev/null)" || continue
+      app_id="$(plutil -extract Entitlements.application-identifier raw - <<< "$plist" 2>/dev/null)" || continue
+      list_has "$app_id" "$*" || continue
+      [ "$(plutil -extract TeamIdentifier.0 raw - <<< "$plist" 2>/dev/null)" = "$TEAM" ] || continue
+      [ "$(plutil -extract IsXcodeManaged raw - <<< "$plist" 2>/dev/null)" = true ] || continue
+      [ "$(plutil -extract LocalProvision raw - <<< "$plist" 2>/dev/null)" = true ] || continue
+      grep -qF "<string>$UDID</string>" <<< "$plist" || continue
+      uuid="$(plutil -extract UUID raw - <<< "$plist")" || fail "Missing profile UUID for $app_id"
+      OLD_UUIDS="${OLD_UUIDS:+$OLD_UUIDS }$uuid"
+      HELD[$HELD_COUNT]="$file"
+      HELD_COUNT=$((HELD_COUNT+1))
+      mv -n "$file" "$file.sidex-$HOLD_ID" && [ ! -e "$file" ] || fail "Cannot set aside the cached profile for $app_id"
+    done
+  done
+}
+
+restore_profiles() {
+  local file saved
+  while [ "$HELD_COUNT" -gt 0 ]; do
+    HELD_COUNT=$((HELD_COUNT-1))
+    file="${HELD[$HELD_COUNT]}"; saved="$file.sidex-$HOLD_ID"
+    [ -f "$saved" ] || continue
+    if [ ! -e "$file" ]; then mv -n "$saved" "$file" || :; fi
+    if [ -f "$saved" ]; then
+      # Xcode may have downloaded the very same profile again.
+      if cmp -s "$saved" "$file"; then rm -f "$saved"; else echo "Profile backup retained: $saved" >&2; fi
+    fi
+  done
+}
+
+profile_date() {
+  local stamp
+  stamp="$(plutil -extract "$1" raw -)" || return 1
+  date -ju -f '%Y-%m-%dT%H:%M:%SZ' "$stamp" +%s
+}
+
+check_profile() { # Keep the earliest expiry: an extension can run out before its host.
+  local plist expiry created uuid
+  plist="$(security cms -D -i "$1" 2>/dev/null)" || fail "Cannot decode profile for $2"
+  grep -qF "<string>$UDID</string>" <<< "$plist" || fail "Profile for $2 lacks device $UDID"
+  expiry="$(profile_date ExpirationDate <<< "$plist")" || fail "Invalid profile date for $2"
+  [ "$expiry" -gt "$(date +%s)" ] || fail "Xcode returned an expired profile for $2"
+  if [ "$(plutil -extract LocalProvision raw - <<< "$plist" 2>/dev/null)" = true ]; then
+    [ "$(plutil -extract Entitlements.application-identifier raw - <<< "$plist")" = "$TEAM.$2" ] || fail "Wrong app profile for $2"
+    created="$(profile_date CreationDate <<< "$plist")" || fail "Missing profile issue date for $2"
+    uuid="$(plutil -extract UUID raw - <<< "$plist")" || fail "Missing profile UUID for $2"
+    # Allow a little clock skew, but never count another week from the install date.
+    if list_has "$uuid" "$OLD_UUIDS" || [ "$created" -lt "$((MINT_STARTED - 120))" ] ||
+       [ "$expiry" -lt "$((MINT_STARTED + 7*86400 - 120))" ]; then
+      fail "Apple did not issue a fresh seven-day profile for $2 (expires $(local_time "$expiry")). Nothing installed. Check your Xcode account and retry."
+    fi
+  fi
+  if [ -z "$PROFILE_EXPIRY" ] || [ "$expiry" -lt "$PROFILE_EXPIRY" ]; then PROFILE_EXPIRY="$expiry"; fi
+}
+
+local_time() { date -r "$1" '+%Y-%m-%d %H:%M %Z'; }
+
+schedule_reminder() { # key, label, expiry (Unix seconds)
+  local alarm=$(($3 - 86400)) now
+  [ "${SIDEX_REMINDERS:-1}" != 0 ] || return 0
+  now=$(date +%s)
+  [ "$3" -gt "$now" ] || return 0
+  if [ "$alarm" -le "$now" ]; then alarm=$((now + 60)); fi
+  if osascript "$SCRIPT_DIR/sidex-reminder.applescript" "$1" "$2" "$(date -r "$3" '+%d.%m.%Y %H:%M %Z')" "$alarm" >/dev/null; then
+    info "Reminder: $(local_time "$alarm")"
+  else
+    echo "Reminder not set. Allow Reminders in System Settings > Privacy & Security > Automation, then run: sidex status --remind" >&2
+  fi
+}
+
+expiry_file() {
+  printf '%s/%s.expiry\n' "$EXPIRY_DIR" "$(printf '%s|%s' "$1" "$2" | shasum -a 256 | cut -c1-24)"
+}
+
+record_expiry() {
+  local key file tmp label previous="" name
+  file="$(expiry_file "$UDID" "$APP_NEW")"
+  key="${file##*/}"; key="${key%.expiry}"
+  name="$(plutil -extract CFBundleDisplayName raw "$APP_DIR/Info.plist" 2>/dev/null)" || name="${APP_DIR##*/}"
+  label="${DEVICE_NAME%% (iOS *} — ${name%.app}"
+  label="${label//$'\n'/ }"
+  info "Profile valid until: $(local_time "$PROFILE_EXPIRY")"
+  if [ -f "$file" ]; then
+    IFS= read -r previous < "$file"
+    if [ "$previous" = "$PROFILE_EXPIRY" ]; then
+      echo "Warning: profile expiry did NOT change. Reinstalling did not renew the signature period." >&2
+    elif [ "$previous" -gt "$PROFILE_EXPIRY" ]; then
+      echo "Warning: the new profile expires earlier than the previous one." >&2
+    else
+      info "Profile renewed (previous expiry: $(local_time "$previous"))"
+    fi
+  fi
+  if [ "$PROFILE_EXPIRY" -le "$(($(date +%s) + 86400))" ]; then
+    echo "Warning: less than 24 hours left. A fresh profile is needed." >&2
+  fi
+  if ! mkdir -p "$EXPIRY_DIR" || ! tmp="$(mktemp "$EXPIRY_DIR/.expiry.XXXXXXXX")" ||
+      ! printf '%s\n%s\n' "$PROFILE_EXPIRY" "$label" > "$tmp" || ! mv -f "$tmp" "$file"; then
+    echo "Could not save expiry to $EXPIRY_DIR" >&2
+  fi
+  schedule_reminder "$key" "$label" "$PROFILE_EXPIRY"
+}
+
+cmd_status() {
+  local file key expiry label left now seen=0
+  now=$(date +%s)
+  for file in "$EXPIRY_DIR"/*.expiry; do
+    [ -f "$file" ] || continue
+    { IFS= read -r expiry && IFS= read -r label; } < "$file" || continue
+    case "$expiry" in ''|*[!0-9]*) continue ;; esac
+    # Older records used "App version — Device (bundle.id)".
+    label="$(printf '%s' "$label" | sed -E 's/^(.+) [0-9][^ ]* — (.+) \([A-Za-z0-9.-]+\)$/\2 — \1/')"
+    seen=1; left=$((expiry - now))
+    if [ "$left" -le 0 ]; then left="expired"; else left="$((left / 86400))d $((left / 3600 % 24))h left"; fi
+    printf '%s  (%s)  %s\n' "$(local_time "$expiry")" "$left" "$label"
+    if [ "${1:-}" = --remind ]; then
+      key="${file##*/}"
+      schedule_reminder "${key%.expiry}" "$label" "$expiry"
+    fi
+  done
+  [ "$seen" = 1 ] || echo "No saved profiles yet. Install or refresh an app first."
 }
 
 profile_cert() { # $1=profile -> prints the hash; codesign accepts the hash directly
@@ -302,7 +483,8 @@ cmd_pair() {
       *) fail "Unknown option for pair: $1 (usage: sidex pair [--to NAME|BUNDLE] [--out FILE] [--save-only])" ;;
     esac
   done
-  select_device; info "Device: $UDID"
+  select_device || exit 1
+  info "Device: $UDID"
   [ -n "$OUT" ] || OUT="$PWD/ALTPairingFile.mobiledevicepairing"
   info "Asking usbmuxd for the pairing record..."
   if pair_record_usbmuxd "$UDID" "$OUT"; then
@@ -346,7 +528,7 @@ export_p12() { # $1=out file $2=password; needs TEAM; exports only TEAM's identi
   rm -f "$1"
   KC="$(security default-keychain 2>/dev/null | tr -d ' "')"
   [ -n "$KC" ] || KC="$HOME/Library/Keychains/login.keychain-db"
-  VD="$(mktemp -d)"; VK="$VD/filter.keychain-db"; VK2="$VD/check.keychain-db"
+  VD="$(mktemp -d)" || return 1; VK="$VD/filter.keychain-db"; VK2="$VD/check.keychain-db"
   KCPW="$(openssl rand -hex 8)"
   R="$(security export -k "$KC" -t identities -f pkcs12 -o "$VD/all.p12" -P "$2" 2>&1)" || {
     echo "$R" | tail -2 >&2
@@ -426,6 +608,10 @@ cmd_cert() {
       *) fail "Unknown option for cert: $1 (usage: sidex cert [--password PW] [--out FILE] [--push-to NAME|BUNDLE] [--import-to NAME|BUNDLE])" ;;
     esac
   done
+  if [ -n "$PUSH_TO" ] || [ -n "$IMPORT_TO" ]; then
+    select_device || exit 1
+    info "Device: $UDID"
+  fi
   detect_team; info "Team: $TEAM"
   find_cert; info "Certificate: $CERT"
   [ -n "$OUT" ] || OUT="$PWD/AppleDevelopment-$TEAM.p12"
@@ -433,9 +619,6 @@ cmd_cert() {
   export_p12 "$OUT" "$PW" || fail "Certificate export failed"
   info "Certificate file: $OUT"
   info "Password: $PW  (only needed for a manual import)"
-  if [ -n "$PUSH_TO" ] || [ -n "$IMPORT_TO" ]; then
-    select_device; info "Device: $UDID"
-  fi
   if [ -n "$PUSH_TO" ]; then
     BUNDLE="$(resolve_bundle "$PUSH_TO")"
     push_to_app "$OUT" "$BUNDLE" "sidex-cert.p12"
@@ -448,7 +631,8 @@ cmd_cert() {
     info "Imported into $BUNDLE - no file picker, no password typing"
   fi
   if [ -z "$PUSH_TO" ] && [ -z "$IMPORT_TO" ] && [ -t 0 ] && confirm "Send the .p12 to an app on the iPhone now?"; then
-    select_device; info "Device: $UDID"
+    select_device || exit 1
+    info "Device: $UDID"
     BUNDLE="$(pick_app)" || BUNDLE=""
     if [ -n "$BUNDLE" ]; then
       case "$(printf '%s' "$BUNDLE" | tr '[:upper:]' '[:lower:]')" in
@@ -470,7 +654,8 @@ cmd_cert() {
 }
 
 cmd_unpair() {
-  select_device; info "Device: $UDID"
+  select_device || exit 1
+  info "Device: $UDID"
   ensure_helper
   "$HELPER" unpair "$UDID"
 }
@@ -483,7 +668,8 @@ cmd_devices() {
 }
 
 cmd_apps() {
-  select_device; info "Device: $UDID"
+  select_device || exit 1
+  info "Device: $UDID"
   detect_team; info "Team: $TEAM"
   local LIST TC
   LIST="$(apps_query all "$TEAM")"
@@ -492,125 +678,15 @@ cmd_apps() {
   info "Yours: ${TC:-0} - free IDs keep ~3 apps at once"
 }
 
-if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
-
-if [ $# -gt 0 ] && [ ! -f "$1" ]; then
-  case "$1" in
-    pair) shift; cmd_pair "$@"; exit $? ;;
-    cert) shift; cmd_cert "$@"; exit $? ;;
-    unpair) cmd_unpair; exit $? ;;
-    devices) cmd_devices; exit $? ;;
-    apps) cmd_apps; exit $? ;;
-    help|--help|-h) usage; exit 0 ;;
-  esac
-fi
-
-if [ $# -eq 0 ]; then
-  echo "sidex — install IPAs with a free Apple ID (no servers)"
-  echo
-  echo "  1) Install / refresh an app (.ipa)"
-  echo "  2) Export certificate (.p12 for LiveContainer)"
-  echo "  3) Pair device (pairing file for SideStore / LiveContainer / StikDebug)"
-  echo "  q) Quit"
-  ask "What to do" 1
-  case "$REPLY" in
-    1) : ;;
-    2|cert) cmd_cert; exit $? ;;
-    3|pair) cmd_pair; exit $? ;;
-    q|Q|quit|exit) exit 0 ;;
-    *) fail "Unknown choice: $REPLY" ;;
-  esac
-  echo
-  echo "Drag & drop the .ipa file into this window and press Enter."
-  printf "IPA path: "; IFS= read -r IPA_IN || exit 2
-  IPA="$(echo "$IPA_IN" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//")"
-  IPA="${IPA//\\ / }"
-  [ -n "$IPA" ] || exit 2
-  set --
-elif [ -f "$1" ]; then
-  IPA="$1"; shift
-else
-  IPA="$*"; set --
-fi
-STRIP_WATCH=1
-for A in "$@"; do
-  case "$A" in
-    --keep-watch) STRIP_WATCH=0 ;;
-    *) fail "Unknown option: $A (usage: $0 <app.ipa> [--keep-watch])" ;;
-  esac
-done
-[ -f "$IPA" ] || fail "No such file: $IPA"
-command -v xcodebuild >/dev/null 2>&1 || fail "Xcode not found (full Xcode required, CLT is not enough)"
-XV="$(xcodebuild -version 2>/dev/null | head -1 | sed -n 's/^Xcode \([0-9][0-9]*\).*/\1/p')"
-[ "${XV:-0}" -ge 15 ] 2>/dev/null || fail "Xcode 15+ required (devicectl era). Found: $(xcodebuild -version 2>/dev/null | head -1)"
-ensure_helper
-
-select_device
-info "Device: $UDID"
-ensure_paired   # the Trust dialog lives here: pair (or re-pair) before anything else talks devicectl
-
-detect_team
-info "Team: $TEAM"
-
-WORK="$SCRIPT_DIR/work"; rm -rf "$WORK"; mkdir -p "$WORK"
-unzip -q "$IPA" -d "$WORK" || fail "Failed to unzip IPA"
-APP_DIR=""
-for CAND in "$WORK"/Payload/*.app; do
-  if [ -d "$CAND" ]; then APP_DIR="$CAND"; break; fi
-done
-[ -n "$APP_DIR" ] || fail "No .app inside Payload"
-if [ "$STRIP_WATCH" = 1 ]; then
-  for W in "$APP_DIR/Watch" "$APP_DIR/com.apple.WatchPlaceholder"; do
-    if [ -e "$W" ]; then rm -rf "$W"; info "Removed Watch app (free accounts cannot sign it): $(basename "$W")"; fi
-  done
-fi
-APP_BID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Info.plist" 2>/dev/null)" \
-  || fail "No CFBundleIdentifier"
-info "App: $APP_BID"
-
-INSTALLED=""; for TRY in 1 2 3; do
-  INSTALLED="$(xcrun devicectl device info apps --device "$UDID" -j /dev/stdout 2>/dev/null | "$HELPER" installed-bundle "$APP_BID")"; [ -n "$INSTALLED" ] && break; sleep 2; done
-if [ -n "$INSTALLED" ]; then APP_NEW="$INSTALLED"; info "Already installed, updating: $APP_NEW (data will be kept)";
-else APP_NEW="$APP_BID.$TEAM"; info "New ID: $APP_NEW"; fi
-
-if [ -z "$INSTALLED" ]; then
-  TALIST="$(apps_query team "$TEAM")"
-  TAN="$(printf '%s\n' "$TALIST" | grep -c . || true)"
-  if [ "${TAN:-0}" -ge 3 ]; then
-    echo "  Note: free IDs keep ~3 apps at once. Already yours ($TAN):"
-    printf '%s\n' "$TALIST" | while IFS=$'\t' read -r NM B MK; do
-      [ -n "$B" ] && echo "    - $NM  ($B)"
-    done
-    echo "  iOS will likely refuse it — delete an app on the iPhone first."
-  fi
-fi
-
-APPEX_LIST=""
-for SUBDIR in PlugIns AppClips; do
-for A in "$APP_DIR"/$SUBDIR/*.appex; do
-  [ -d "$A" ] || continue
-  OB="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$A/Info.plist" 2>/dev/null)" || continue
-  REL="${A#"$APP_DIR"/}"; REL="${REL%.appex}"
-  SHORT="${OB##*.}"
-  APPEX_LIST="$APPEX_LIST
-$REL|$OB|$APP_NEW.$SHORT"
-done
-done
-if [ -n "$APPEX_LIST" ]; then printf '%s\n' "$APPEX_LIST" | sed -n '/./s/^/  appex: /p'; fi
-
-STUB="$WORK/stub"; rm -rf "$STUB"; mkdir -p "$STUB"
-cp -r "$SCRIPT_DIR/tpl.xcodeproj" "$STUB/StubApp.xcodeproj"
-cp -r "$SCRIPT_DIR/tplsrc" "$STUB/StubApp"
-PROF="$WORK/profiles"; mkdir -p "$PROF"
-
 mint() { # $1=bundle $2=profile-out
-  R="$(xcodebuild -project "$STUB/StubApp.xcodeproj" -target StubApp -configuration Debug \
+  R="$(xcodebuild -project "$STUB/StubApp.xcodeproj" -scheme StubApp -configuration Debug \
+    -derivedDataPath "$WORK/DerivedData" \
     -destination "id=$UDID" -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
     "DEVELOPMENT_TEAM=$TEAM" "PRODUCT_BUNDLE_IDENTIFIER=$1" \
     "CONFIGURATION_BUILD_DIR=$WORK/build-tmp" build 2>&1)"
   echo "$R" | grep -q "BUILD SUCCEEDED" || {
     if echo "$R" | grep -qEi "no devices|not registered"; then
-      fail "Apple still does not see the device in your team. Fallback: open $STUB/StubApp.xcodeproj in Xcode, select your team, destination = your iPhone, press Run once, then re-run this script." 3
+      fail "Apple still does not see the device in your team. Fallback: open $SCRIPT_DIR/tpl.xcodeproj in Xcode, select your team, destination = your iPhone, press Run once, then re-run this script." 3
     fi
     if echo "$R" | grep -qi "maximum App ID limit"; then
       fail "Apple refused: App ID quota used (10 per free team). Install over an app you already signed (same bundle reuses its ID), or retry in a few days." 4
@@ -619,68 +695,352 @@ mint() { # $1=bundle $2=profile-out
     fail "Failed to mint profile for $1"
   }
   cp "$WORK/build-tmp/StubApp.app/embedded.mobileprovision" "$2" || fail "No profile in build output for $1"
-  profile_has_device "$2" "$UDID" || fail "Profile for $1 lacks device $UDID - not registered in your team. Run once from Xcode against the device, then re-run."
+  check_profile "$2" "$1"
 }
-info "Minting profiles..."
-mint "$APP_NEW" "$PROF/app.mobileprovision" && echo "  ok app"
-while IFS='|' read -r DIR OB NB; do
-  [ -z "$DIR" ] && continue
-  mint "$NB" "$PROF/$(basename "$DIR").mobileprovision" && echo "  ok $DIR"
-done < <(printf '%s\n' "$APPEX_LIST")
 
-CERT="$(profile_cert "$PROF/app.mobileprovision")"
-[ -n "$CERT" ] || fail "No keychain identity matches the profile cert. Drop stale Apple Development certs (Xcode -> Settings -> Accounts -> Manage Certificates) and re-run."
-info "Certificate: $CERT"
+fetch_livecontainer() {
+  local endpoint=latest meta tag url file
+  [ "$CHANNEL" = nightly ] && endpoint=tags/nightly
+  info "Checking LiveContainer $CHANNEL on GitHub..."
+  meta="$(curl -fsSL --proto '=https' --connect-timeout 10 --max-time 30 \
+    "https://api.github.com/repos/LiveContainer/LiveContainer/releases/$endpoint" \
+    | "$HELPER" lc-release "$CHANNEL" "$ASSET")" || fail "Cannot check $CHANNEL. Retry or use a local IPA."
+  IFS='|' read -r tag DIGEST url <<< "$meta"
+  mkdir -p "$CACHE" || fail "Cannot create $CACHE"
+  file="$CACHE/$CHANNEL-$ASSET"
+  IPA="$WORK/$ASSET"
+  # Pin the file for this attempt; another sidex may replace the cache concurrently.
+  if ln "$file" "$IPA" 2>/dev/null && [ "$(shasum -a 256 "$IPA" | cut -d' ' -f1)" = "$DIGEST" ]; then
+    info "Using verified $ASSET ($tag) from cache"
+    return 0
+  fi
+  rm -f "$IPA"
+  info "Downloading $ASSET ($tag)..."
+  curl -fL --proto '=https' --connect-timeout 10 --max-time 240 --retry 2 -# -o "$IPA" "$url" \
+    || fail "LiveContainer download failed"
+  [ "$(shasum -a 256 "$IPA" | cut -d' ' -f1)" = "$DIGEST" ] || fail "SHA-256 mismatch. Retry to check for a newer release."
+  ln "$IPA" "$WORK/cache" && mv -f "$WORK/cache" "$file" || info "Could not cache download"
+}
 
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_NEW" "$APP_DIR/Info.plist" \
-  || fail "Failed to set bundle id for the app"
-while IFS='|' read -r DIR OB NB; do
-  [ -z "$DIR" ] && continue
-  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $NB" "$APP_DIR/$DIR.appex/Info.plist" \
-    || fail "Failed to set bundle id for $DIR"
-done < <(printf '%s\n' "$APPEX_LIST")
-"$HELPER" entitlements "$TEAM" "$PROF" "$APP_DIR"
-NSIGN_ERR=0
-while IFS= read -r F; do
-  codesign -f -s "$CERT" "$F" >/dev/null 2>&1 || { NSIGN_ERR=$((NSIGN_ERR+1)); echo "  warn: could not sign ${F#$APP_DIR/}" >&2; }
-done < <(find "$APP_DIR" \( -name "*.framework" -o -name "*.dylib" \) -print)
-[ "$NSIGN_ERR" = 0 ] || echo "  Note: $NSIGN_ERR nested binaries kept their old signature — the install may fail" >&2
-while IFS='|' read -r DIR OB NB; do
-  [ -z "$DIR" ] && continue
-  B="$APP_DIR/$DIR.appex"
-  rm -f "$B/embedded.mobileprovision"
-  cp "$PROF/$(basename "$DIR").mobileprovision" "$B/embedded.mobileprovision" || fail "Missing profile for $DIR"
-  codesign -f -s "$CERT" --entitlements "$PROF/$(basename "$DIR").entitlements.plist" "$B" || fail "Failed to sign $DIR"
-done < <(printf '%s\n' "$APPEX_LIST")
-rm -f "$APP_DIR/embedded.mobileprovision"
-cp "$PROF/app.mobileprovision" "$APP_DIR/embedded.mobileprovision"
-codesign -f -s "$CERT" --entitlements "$PROF/app.entitlements.plist" "$APP_DIR" || fail "Failed to sign the app"
+install_source() {
+  if [ $# -eq 0 ]; then
+    menu "Install or drag a local .ipa here" 1 \
+      '1|LiveContainer stable' '2|LiveContainer nightly' \
+      '3|LiveContainer + SideStore stable' '4|LiveContainer + SideStore nightly' '5|Local .ipa'
+    if [ "$REPLY" = 5 ]; then ask "IPA path (q to cancel)"; fi
+    case "$REPLY" in
+      1|stable) set -- stable ;;
+      2|nightly) set -- nightly ;;
+      3) set -- stable --sidestore ;;
+      4) set -- nightly --sidestore ;;
+      q|Q) return 1 ;;
+      *) IPA="$(printf '%s' "$REPLY" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'\$//" -e 's/\\ / /g')"
+         set -- "$IPA" ;;
+    esac
+  fi
+  case "$1" in
+    stable|nightly) CHANNEL="$1" ;;
+    *) IPA="$1" ;;
+  esac
+  shift
+  for opt in "$@"; do
+    case "$opt" in
+      --keep-watch) STRIP_WATCH=0 ;;
+      --sidestore) [ -n "$CHANNEL" ] || fail "--sidestore requires stable or nightly"; ASSET=LiveContainer+SideStore.ipa ;;
+      *) fail "Unknown install option: $opt" ;;
+    esac
+  done
+  if [ -n "$CHANNEL" ]; then fetch_livecontainer; fi
+}
 
-OUT="$WORK/signed.ipa"; rm -f "$OUT"
-(cd "$WORK" && zip -qry "$OUT" Payload) || fail "Failed to repack IPA"
-info "Done: $OUT"
-if R="$(xcrun devicectl device install app --device "$UDID" "$OUT" 2>&1)"; then
-  echo "$R" | tail -3
-else
-  echo "$R" | tail -10 >&2
-  fail "Install failed — see the output above"
-fi
-EXP="$(security cms -D -i "$PROF/app.mobileprovision" 2>/dev/null | plutil -extract ExpirationDate raw - 2>/dev/null)"
-info "Profile valid until: $EXP — re-run the script after that"
-LC_APP=""
-case "$(printf '%s' "$APP_NEW" | tr '[:upper:]' '[:lower:]')" in *livecontainer*) LC_APP=1 ;; esac
-if [ -n "$LC_APP" ]; then
-  P12="$WORK/sidex-cert.p12"; PW="$(openssl rand -hex 6)"
-  if export_p12 "$P12" "$PW" && import_cert "$APP_NEW" "$P12" "$PW"; then
-    rm -f "$P12"
-    info "Certificate handed to LiveContainer — no file picker, no password typing."
+# Compare dotted numeric versions, then build numbers. Non-numeric versions are unordered.
+is_downgrade() {
+  awk -v old="$1" -v new="$2" 'BEGIN {
+    if (old !~ /^[0-9.]+$/ || new !~ /^[0-9.]+$/) exit 1
+    n=split(old,a,"."); m=split(new,b,".")
+    for (i=1; i<=n || i<=m; i++) if (a[i]+0 != b[i]+0) exit !(a[i]+0 > b[i]+0)
+    exit 1
+  }'
+}
+
+choose_target() {
+  local rows row id ver build url i=0
+  rows="$(printf '%s' "$APPS_JSON" | "$HELPER" installed-bundle "$APP_BID" "$TEAM")" || fail "Cannot check installed apps"
+  if [ "$AUTO_ACTION" = run ]; then auto_target "$rows"; return; fi
+  APP_NEW="$APP_BID"
+  case "$APP_BID" in *."$TEAM") ;; *) APP_NEW="$APP_BID.$TEAM" ;; esac
+  INSTALLED=""; OLD_URL=""
+  if [ -n "$rows" ]; then
+    row="$rows"
+    if [[ "$rows" == *$'\n'* ]] || [ "${rows%%|*}" != "$APP_NEW" ]; then
+      local -a options
+      while IFS='|' read -r id ver build url; do
+        i=$((i+1)); options+=("$i|$id   $ver (build $build)")
+      done <<< "$rows"
+      menu "Which copy should be updated?" 1 "${options[@]}"
+      case "$REPLY" in q|Q) return 1 ;; esac
+      row="$(printf '%s\n' "$rows" | awk -v n="$REPLY" 'NR==n')"
+      [ -n "$row" ] || fail "No copy $REPLY"
+    fi
+    IFS='|' read -r INSTALLED ver build OLD_URL <<< "$row"
+    APP_NEW="$INSTALLED"; OLD_VERSION="$ver"; OLD_BUILD="$build"
+    info "Updating $APP_NEW in place: $ver ($build) -> $VERSION ($BUILD)"
   else
-    info "Auto-import failed; import $P12 manually in LiveContainer (password: $PW)"
+    info "New ID: $APP_NEW"
+  fi
+  if [ "$AUTO_ACTION" = setup ]; then return 0; fi
+  if [ -n "$CHANNEL" ]; then RECEIPT="$CACHE/$UDID-$APP_NEW.last"; fi
+  [ -n "$INSTALLED" ] || return 0
+  if is_downgrade "$ver" "$VERSION" || { [ "$VERSION" = "$ver" ] && is_downgrade "$build" "$BUILD"; }; then
+    confirm "The installed version is newer. Downgrade anyway?" || return 1
+  elif [ -n "$CHANNEL" ] && [ "$VERSION" = "$ver" ] && [ "$BUILD" = "$build" ]; then
+    # Nightlies can replace the binary without bumping either version field.
+    if [ -n "$OLD_URL" ] && [ -f "$RECEIPT" ] && [ "$(cat "$RECEIPT")" = "$DIGEST|$OLD_URL" ]; then
+      info "Already on the latest $CHANNEL ($ASSET)."
+      if [ -t 0 ]; then confirm "Refresh the signature anyway?" || return 1; fi
+    else
+      info "Same version number; installing the verified $CHANNEL build (revision may differ)."
+    fi
+  fi
+  return 0
+}
+
+verify_install() {
+  local attempt row id ver="" build="" url
+  REPLACEMENT_CONFIRMED=1
+  for attempt in 1 2 3 4; do
+    [ "$attempt" = 1 ] || sleep 2
+    APPS_JSON=""; device_apps
+    row="$(printf '%s' "$APPS_JSON" | "$HELPER" installed-bundle "$APP_NEW")" || continue
+    IFS='|' read -r id ver build url <<< "$row"
+    [ "$id" = "$APP_NEW" ] || continue
+    [ -z "$VERSION" ] || [ "$ver" = "$VERSION" ] || continue
+    [ -z "$BUILD" ] || [ "$build" = "$BUILD" ] || continue
+    if [ -n "$INSTALLED" ] && [ "$ver" = "$OLD_VERSION" ] && [ "$build" = "$OLD_BUILD" ] &&
+        { [ -z "$OLD_URL" ] || [ -z "$url" ] || [ "$OLD_URL" = "$url" ]; }; then
+      [ "$attempt" = 4 ] || continue
+      REPLACEMENT_CONFIRMED=0
+      echo "Warning: cannot confirm replacement of same build. Keeping previous expiry and reminder." >&2
+    elif [ -n "$CHANNEL" ] && [ -n "$url" ]; then
+      printf '%s|%s\n' "$DIGEST" "$url" > "$RECEIPT" || info "Could not save version check"
+    fi
+    INSTALLED_URL="$url"
+    info "On device: $id $ver (build $build)"
+    return 0
+  done
+  fail "Could not verify $APP_NEW: expected $VERSION ($BUILD), device reports ${ver:-not found} (${build:-?})"
+}
+
+cmd_install() (
+  # One private workspace per attempt, including Xcode products and the temporary .p12.
+  umask 077
+  select_device || exit 1
+  info "Device: $UDID"
+  ensure_helper
+  WORK="$(mktemp -d "${TMPDIR:-/tmp}/sidex.XXXXXXXX")" || fail "Cannot create workspace"
+  HELD_COUNT=0; HOLD_ID="${WORK##*/}"; OLD_UUIDS=""
+  trap 'restore_profiles; rm -rf "$WORK"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+  IPA=""; CHANNEL=""; STRIP_WATCH=1; ASSET=LiveContainer.ipa
+  CACHE="$HOME/Library/Caches/sidex"
+  install_source "$@" || exit 0
+  [ -f "$IPA" ] || fail "No such file: $IPA"
+  command -v xcodebuild >/dev/null 2>&1 || fail "Xcode not found (full Xcode required, CLT is not enough)"
+  XV="$(xcodebuild -version 2>/dev/null | head -1 | sed -n 's/^Xcode \([0-9][0-9]*\).*/\1/p')"
+  [ "${XV:-0}" -ge 15 ] 2>/dev/null || fail "Xcode 15+ required (devicectl era). Found: $(xcodebuild -version 2>/dev/null | head -1)"
+  if [ "$AUTO_ACTION" = run ]; then
+    STRIP_WATCH="$AUTO_STRIP"
+    device_apps
+    [ -n "$APPS_JSON" ] || fail "Phone unavailable; will retry later"
+  else
+    install_lock
+    ensure_paired
+  fi
+
+  detect_team
+  info "Team: $TEAM"
+
+  unzip -qo "$IPA" -d "$WORK/input" || fail "Failed to unzip IPA"
+  APP_DIR=""
+  for CAND in "$WORK/input"/Payload/*.app; do
+    if [ -d "$CAND" ]; then APP_DIR="$CAND"; break; fi
+  done
+  [ -n "$APP_DIR" ] || fail "No .app inside Payload"
+  if [ "$STRIP_WATCH" = 1 ]; then
+    for W in "$APP_DIR/Watch" "$APP_DIR/com.apple.WatchPlaceholder"; do
+      if [ -e "$W" ]; then rm -rf "$W"; info "Removed Watch app (free accounts cannot sign it): $(basename "$W")"; fi
+    done
+  fi
+  APP_BID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_DIR/Info.plist" 2>/dev/null)" \
+    || fail "No CFBundleIdentifier"
+  [ -z "$CHANNEL" ] || [ "$APP_BID" = com.kdt.livecontainer ] || fail "Unexpected LiveContainer bundle ID: $APP_BID"
+  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DIR/Info.plist" 2>/dev/null)"
+  BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_DIR/Info.plist" 2>/dev/null)"
+  info "App: $APP_BID  $VERSION (build $BUILD)"
+  choose_target || exit 0
+  if [ "$AUTO_ACTION" = setup ]; then auto_setup; exit $?; fi
+
+  if [ -z "$INSTALLED" ]; then
+    TALIST="$(apps_query team "$TEAM")"
+    TAN="$(printf '%s\n' "$TALIST" | grep -c . || true)"
+    if [ "${TAN:-0}" -ge 3 ]; then
+      echo "  Note: free IDs keep ~3 apps at once. Already yours ($TAN):"
+      printf '%s\n' "$TALIST" | while IFS=$'\t' read -r NM B MK; do
+        [ -n "$B" ] && echo "    - $NM  ($B)"
+      done
+      echo "  iOS will likely refuse it — delete an app on the iPhone first."
+    fi
+  fi
+
+  APPEX_LIST=""
+  for A in "$APP_DIR"/{PlugIns,AppClips}/*.appex; do
+    [ -d "$A" ] || continue
+    OB="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$A/Info.plist" 2>/dev/null)" || continue
+    REL="${A#"$APP_DIR"/}"; REL="${REL%.appex}"
+    APPEX_LIST="${APPEX_LIST}${APPEX_LIST:+$'\n'}$REL|$OB|$APP_NEW.${OB##*.}"
+  done
+  if [ -n "$APPEX_LIST" ]; then printf '%s\n' "$APPEX_LIST" | sed -n '/./s/^/  appex: /p'; fi
+
+  STUB="$WORK/stub"; mkdir -p "$STUB" || fail "Cannot create stub directory"
+  cp -r "$SCRIPT_DIR/tpl.xcodeproj" "$STUB/StubApp.xcodeproj" || fail "Cannot copy stub project"
+  cp -r "$SCRIPT_DIR/tplsrc" "$STUB/StubApp" || fail "Cannot copy stub sources"
+  PROF="$WORK/profiles"; mkdir -p "$PROF" || fail "Cannot create profile directory"
+
+  PROFILE_EXPIRY=""
+  info "Requesting fresh signing profiles..."
+  TARGET_IDS=("$TEAM.$APP_NEW")
+  while IFS='|' read -r DIR OB NB; do
+    [ -z "$DIR" ] || TARGET_IDS+=("$TEAM.$NB")
+  done < <(printf '%s\n' "$APPEX_LIST")
+  hold_profiles "${TARGET_IDS[@]}"
+  MINT_STARTED=$(date +%s)
+  mint "$APP_NEW" "$PROF/app.mobileprovision" && echo "  ok app"
+  while IFS='|' read -r DIR OB NB; do
+    [ -z "$DIR" ] && continue
+    mint "$NB" "$PROF/$(basename "$DIR").mobileprovision" && echo "  ok $DIR"
+  done < <(printf '%s\n' "$APPEX_LIST")
+
+  restore_profiles
+  CERT="$(profile_cert "$PROF/app.mobileprovision")"
+  [ -n "$CERT" ] || fail "No keychain identity matches the profile cert. Drop stale Apple Development certs (Xcode -> Settings -> Accounts -> Manage Certificates) and re-run."
+  info "Certificate: $CERT"
+
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_NEW" "$APP_DIR/Info.plist" \
+    || fail "Failed to set bundle id for the app"
+  while IFS='|' read -r DIR OB NB; do
+    [ -z "$DIR" ] && continue
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $NB" "$APP_DIR/$DIR.appex/Info.plist" \
+      || fail "Failed to set bundle id for $DIR"
+  done < <(printf '%s\n' "$APPEX_LIST")
+  "$HELPER" entitlements "$TEAM" "$PROF" "$APP_DIR" || fail "Failed to prepare entitlements"
+  NSIGN_ERR=0
+  while IFS= read -r F; do
+    codesign -f -s "$CERT" "$F" >/dev/null 2>&1 || { NSIGN_ERR=$((NSIGN_ERR+1)); echo "  warn: could not sign ${F#$APP_DIR/}" >&2; }
+  done < <(find "$APP_DIR" \( -name "*.framework" -o -name "*.dylib" \) -print)
+  [ "$NSIGN_ERR" = 0 ] || echo "  Note: $NSIGN_ERR nested binaries kept their old signature — the install may fail" >&2
+  while IFS='|' read -r DIR OB NB; do
+    [ -z "$DIR" ] && continue
+    B="$APP_DIR/$DIR.appex"
+    rm -f "$B/embedded.mobileprovision"
+    cp "$PROF/$(basename "$DIR").mobileprovision" "$B/embedded.mobileprovision" || fail "Missing profile for $DIR"
+    codesign -f -s "$CERT" --entitlements "$PROF/$(basename "$DIR").entitlements.plist" "$B" || fail "Failed to sign $DIR"
+  done < <(printf '%s\n' "$APPEX_LIST")
+  rm -f "$APP_DIR/embedded.mobileprovision"
+  cp "$PROF/app.mobileprovision" "$APP_DIR/embedded.mobileprovision" || fail "Cannot embed profile"
+  codesign -f -s "$CERT" --entitlements "$PROF/app.entitlements.plist" "$APP_DIR" || fail "Failed to sign the app"
+
+  if [ "$AUTO_ACTION" = run ]; then
+    # The phone can leave the network or be updated during provisioning.
+    auto_connected || fail "Home Wi-Fi or selected phone no longer available"
+    APPS_JSON=""; device_apps
+    choose_target || fail "Auto-refresh target changed"
+  fi
+  info "Installing $APP_NEW..."
+  if R="$(xcrun devicectl device install app --device "$UDID" "$APP_DIR" 2>&1)"; then
+    echo "$R" | tail -3
+  else
+    echo "$R" | tail -10 >&2
+    fail "Install failed — see the output above"
+  fi
+  verify_install
+  if [ "$REPLACEMENT_CONFIRMED" = 1 ]; then
+    record_expiry
+    if auto_settings && [ "$UDID" = "$AUTO_UDID" ] && [ "$TEAM" = "$AUTO_TEAM" ] && [ "$APP_NEW" = "$AUTO_BUNDLE" ]; then
+      auto_save "$INSTALLED_URL" || info "Auto-refresh source not updated; run sidex auto enable again."
+    fi
+  fi
+  # Never export a private key or foreground the app from a launch agent.
+  if [ "$AUTO_ACTION" = run ]; then exit 0; fi
+  LC_APP=""
+  case "$(printf '%s' "$APP_NEW" | tr '[:upper:]' '[:lower:]')" in *livecontainer*) LC_APP=1 ;; esac
+  if [ -n "$LC_APP" ]; then
+    P12="$WORK/sidex-cert.p12"; PW="$(openssl rand -hex 6)"
+    if export_p12 "$P12" "$PW" && import_cert "$APP_NEW" "$P12" "$PW"; then
+      rm -f "$P12"
+      info "Certificate handed to LiveContainer — no file picker, no password typing."
+    else
+      info "Auto-import failed. Retry with: sidex cert --import-to $APP_NEW"
+      R="$(xcrun devicectl device process launch --device "$UDID" --terminate-existing "$APP_NEW" 2>&1)" || true
+      echo "$R" | tail -1
+    fi
+  else
     R="$(xcrun devicectl device process launch --device "$UDID" --terminate-existing "$APP_NEW" 2>&1)" || true
     echo "$R" | tail -1
   fi
+  info "All done."
+)
+
+interactive() {
+  ensure_helper
+  while :; do
+    if ! select_device; then
+      menu "No device available" r 'r|Retry' 'c|Offline certificate export' 's|Saved profile expiries' 'a|Auto-refresh' 'q|Quit'
+      case "$REPLY" in q|Q) return 0 ;; c|C) (cmd_cert) ;; s|S) cmd_status ;; a|A) cmd_auto ;; esac
+      continue
+    fi
+    if [ "${1:-}" = install ]; then
+      cmd_install && return 0
+      menu "Install failed" r 'r|Retry' 'd|Change device' 'q|Quit'
+      case "$REPLY" in q|Q) return 0 ;; d|D) UDID=""; APPS_JSON="" ;; esac
+      continue
+    fi
+    echo
+    menu "sidex — $DEVICE_NAME" 1 \
+      '1|Install / refresh (LiveContainer or local .ipa)' \
+      '2|Export certificate (.p12 for LiveContainer)' \
+      '3|Pair device' '4|Saved profile expiries' '5|Home Wi-Fi auto-refresh' 'd|Change device' 'q|Quit'
+    # A failed action exits only its subshell, not the interactive menu.
+    case "$REPLY" in
+      1|install) cmd_install ;;
+      2|cert) (cmd_cert) ;;
+      3|pair) (cmd_pair) ;;
+      4|status) cmd_status ;;
+      5|auto) cmd_auto ;;
+      d|D) UDID=""; APPS_JSON="" ;;
+      q|Q|quit|exit) return 0 ;;
+      *) echo "Unknown choice: $REPLY" >&2 ;;
+    esac
+  done
+}
+
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
+
+if [ $# -eq 0 ]; then
+  interactive
+elif [ -f "$1" ]; then
+  cmd_install "$@"
 else
-  R="$(xcrun devicectl device process launch --device "$UDID" "$APP_NEW" 2>&1)" || true
-  echo "$R" | tail -1
+  case "$1" in
+    install) shift; if [ $# -eq 0 ]; then interactive install; else cmd_install "$@"; fi ;;
+    pair) shift; cmd_pair "$@" ;;
+    cert) shift; cmd_cert "$@" ;;
+    unpair) cmd_unpair ;;
+    devices) cmd_devices ;;
+    apps) cmd_apps ;;
+    auto) shift; cmd_auto "$@" ;;
+    status) shift; cmd_status "$@" ;;
+    help|--help|-h) usage ;;
+    *) fail "Unknown command or missing IPA: $1 (see sidex --help)" ;;
+  esac
 fi
-info "All done."

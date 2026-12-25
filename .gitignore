@@ -4,6 +4,8 @@ build-*/
 xcuserdata/
 project.xcworkspace/
 *.p12
+*.ipa
+*.mobileprovision
 *.mobiledevicepairing
 LOCAL_NOTES.md
 
