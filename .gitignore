@@ -11,3 +11,5 @@ LOCAL_NOTES.md
 
 build/
 helper-cache/
+
+/tests/

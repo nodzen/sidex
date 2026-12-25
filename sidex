@@ -3,6 +3,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UDID=""; APPS_JSON=""
 EXPIRY_DIR="$HOME/Library/Application Support/sidex/profiles"
+REMINDERS_FILE="$HOME/Library/Application Support/sidex/reminders-enabled"
 
 fail() { echo "ERROR: $1" >&2; exit "${2:-1}"; }
 info() { echo "==> $*"; }
@@ -107,7 +108,8 @@ usage() {
   echo "  sidex devices                                             list connected iPhones/iPads"
   echo "  sidex apps                                                list apps installed on the device"
   echo "  sidex auto [enable [IPA]|status|disable]                 home Wi-Fi auto-refresh"
-  echo "  sidex status [--remind]                                   saved profile expiries, optionally sync Reminders"
+  echo "  sidex status [--remind]                                   saved expiries; --remind syncs once"
+  echo "  sidex reminders [on|off|status]                           automatic macOS reminders (default: off)"
   echo "  sidex unpair                                              forget this Mac on the iPhone (Trust asked again)"
   echo ""
   echo "env: SIDEX_TEAM=XXXXXXXXXX  skip Team ID detection (multiple Apple IDs)"
@@ -361,9 +363,38 @@ check_profile() { # Keep the earliest expiry: an extension can run out before it
 
 local_time() { date -r "$1" '+%Y-%m-%d %H:%M %Z'; }
 
-schedule_reminder() { # key, label, expiry (Unix seconds)
+reminders_enabled() {
+  case "${SIDEX_REMINDERS:-}" in
+    1) return 0 ;;
+    '') [ -f "$REMINDERS_FILE" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+cmd_reminders() (
+  local action="${1:-}" state=off
+  reminders_enabled && state=on
+  if [ -z "$action" ]; then
+    menu "macOS Reminders: $state" q 'e|Enable and sync saved expiries' 'd|Disable automatic reminders' 'q|Back'
+    case "$REPLY" in e) action=on ;; d) action=off ;; *) return 0 ;; esac
+  fi
+  case "$action" in
+    on|enable)
+      mkdir -p "${REMINDERS_FILE%/*}" && touch "$REMINDERS_FILE" || fail "Cannot save reminder settings"
+      info "Automatic reminders enabled"
+      cmd_status --remind ;;
+    off|disable)
+      rm -f "$REMINDERS_FILE" || fail "Cannot save reminder settings"
+      info "Automatic reminders disabled. Existing reminders kept." ;;
+    status) info "Automatic reminders: $state" ;;
+    *) fail "Usage: sidex reminders [on|off|status]" ;;
+  esac
+)
+
+schedule_reminder() { # key, label, expiry (Unix seconds), optional one-time sync
   local alarm=$(($3 - 86400)) now
-  [ "${SIDEX_REMINDERS:-1}" != 0 ] || return 0
+  [ "${SIDEX_REMINDERS:-}" != 0 ] || return 0
+  [ "${4:-}" = once ] || reminders_enabled || return 0
   now=$(date +%s)
   [ "$3" -gt "$now" ] || return 0
   if [ "$alarm" -le "$now" ]; then alarm=$((now + 60)); fi
@@ -420,7 +451,7 @@ cmd_status() {
     printf '%s  (%s)  %s\n' "$(local_time "$expiry")" "$left" "$label"
     if [ "${1:-}" = --remind ]; then
       key="${file##*/}"
-      schedule_reminder "${key%.expiry}" "$label" "$expiry"
+      schedule_reminder "${key%.expiry}" "$label" "$expiry" once
     fi
   done
   [ "$seen" = 1 ] || echo "No saved profiles yet. Install or refresh an app first."
@@ -995,8 +1026,8 @@ interactive() {
   ensure_helper
   while :; do
     if ! select_device; then
-      menu "No device available" r 'r|Retry' 'c|Offline certificate export' 's|Saved profile expiries' 'a|Auto-refresh' 'q|Quit'
-      case "$REPLY" in q|Q) return 0 ;; c|C) (cmd_cert) ;; s|S) cmd_status ;; a|A) cmd_auto ;; esac
+      menu "No device available" r 'r|Retry' 'c|Offline certificate export' 's|Saved profile expiries' 'a|Auto-refresh' 'r|Reminders' 'q|Quit'
+      case "$REPLY" in q|Q) return 0 ;; c|C) (cmd_cert) ;; s|S) cmd_status ;; a|A) cmd_auto ;; r|R) cmd_reminders ;; esac
       continue
     fi
     if [ "${1:-}" = install ]; then
@@ -1009,7 +1040,7 @@ interactive() {
     menu "sidex — $DEVICE_NAME" 1 \
       '1|Install / refresh (LiveContainer or local .ipa)' \
       '2|Export certificate (.p12 for LiveContainer)' \
-      '3|Pair device' '4|Saved profile expiries' '5|Home Wi-Fi auto-refresh' 'd|Change device' 'q|Quit'
+      '3|Pair device' '4|Saved profile expiries' '5|Home Wi-Fi auto-refresh' '6|macOS Reminders' 'd|Change device' 'q|Quit'
     # A failed action exits only its subshell, not the interactive menu.
     case "$REPLY" in
       1|install) cmd_install ;;
@@ -1017,6 +1048,7 @@ interactive() {
       3|pair) (cmd_pair) ;;
       4|status) cmd_status ;;
       5|auto) cmd_auto ;;
+      6|reminders) cmd_reminders ;;
       d|D) UDID=""; APPS_JSON="" ;;
       q|Q|quit|exit) return 0 ;;
       *) echo "Unknown choice: $REPLY" >&2 ;;
@@ -1040,6 +1072,7 @@ else
     apps) cmd_apps ;;
     auto) shift; cmd_auto "$@" ;;
     status) shift; cmd_status "$@" ;;
+    reminders) shift; cmd_reminders "$@" ;;
     help|--help|-h) usage ;;
     *) fail "Unknown command or missing IPA: $1 (see sidex --help)" ;;
   esac

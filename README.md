@@ -39,7 +39,8 @@ Temporary build products, DerivedData and the auto-import certificate are remove
 - `sidex cert [--password PW] [--out FILE] [--push-to NAME|BUNDLE] [--import-to NAME|BUNDLE]` — dev identity `.p12`
 - `sidex devices` / `sidex apps` — list
 - `sidex auto` — set up, inspect or disable home Wi-Fi refresh
-- `sidex status` — saved expiry dates, no phone needed; `sidex status --remind` retries reminder sync
+- `sidex status` — saved expiry dates, no phone needed; `sidex status --remind` syncs once without changing your preference
+- `sidex reminders on|off|status` — manage automatic macOS reminders (off by default)
 - `sidex unpair` — forget this Mac
 - `SIDEX_TEAM=XXXXXXXXXX sidex …` — skip Team ID detection
 
@@ -59,7 +60,9 @@ Seven days start when **Apple issues the profile**, not when you install an upda
 
 After a verified install sidex saves the earliest actual expiry across the app and its extensions in `~/Library/Application Support/sidex/profiles/`. It warns when the date did not move forward. If replacement cannot be confirmed, it keeps the previous record.
 
-One task per phone and bundle ID in macOS Reminders (`Device — App — Expiry`) is scheduled 24 hours before expiry (or shortly if less time remains). Allow Automation access to Reminders and enable notifications. `SIDEX_REMINDERS=0` skips reminder sync without disabling local records. `sidex status` reports the last saved dates, not live device data.
+**macOS Reminders are off by default.** Use `./sidex reminders on` or menu **6 → Enable** to sync existing expiry dates and future installs, including auto-refresh. `./sidex reminders off` stops automatic sync without deleting existing tasks. Local expiry tracking works either way.
+
+When enabled, one task per phone and bundle ID in macOS Reminders (`Device — App — Expiry`) is scheduled 24 hours before expiry (or shortly if less time remains). Allow Automation access to Reminders and enable notifications. `SIDEX_REMINDERS=1` or `0` overrides automatic sync for a single invocation. `sidex status` reports the last saved dates, not live device data.
 
 ## Home Wi-Fi auto-refresh (opt-in)
 
